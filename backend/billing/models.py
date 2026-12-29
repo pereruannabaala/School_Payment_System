@@ -84,5 +84,5 @@ class OfficialReceipt(models.Model):
     )
     balance_before = models.DecimalField(max_digits=10, decimal_places=2)
     balance_after = models.DecimalField(max_digits=10, decimal_places=2)
-    verification_hash = models.UUIDField(default=uuid.uuid4, unique=True)  # Encoded into QR
+    verification_hash = models.CharField(max_length=64, unique=True)
     issued_at = models.DateTimeField(auto_now_add=True)

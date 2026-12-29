@@ -1,11 +1,11 @@
 import csv
+import hashlib
 import io
 import uuid
-import hashlib
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Sum, Count
+from django.db.models import Count, Sum
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.parsers import MultiPartParser
@@ -14,13 +14,23 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import School, Student, FeeTransaction, OfficialReceipt
+from .models import FeeTransaction, OfficialReceipt, School, Student
 from .permissions import IsFounder, IsSchoolAdmin
 from .serializers import (
     CustomTokenObtainPairSerializer,
     SchoolSerializer,
     StudentSerializer,
 )
+
+
+def _build_verification_hash(
+    receipt_no: str,
+    tx_id,
+    provider_receipt: str,
+    balance_after: Decimal,
+) -> str:
+    raw_sig = f"{receipt_no}:{tx_id}:{provider_receipt}:{balance_after}"
+    return hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()
 
 
 # ==========================================
@@ -82,16 +92,25 @@ class InitiatePaymentView(APIView):
 
         try:
             amount = Decimal(str(request.data.get("amount", "0")))
-        except InvalidOperation:
+        except (InvalidOperation, TypeError):
             return Response({"error": "Invalid amount."}, status=status.HTTP_400_BAD_REQUEST)
 
         if amount <= 0:
-            return Response({"error": "Payment amount must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "Payment amount must be greater than zero."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
-            student = Student.objects.select_related("school").get(id=student_id, school__is_verified=True)
+            student = Student.objects.select_related("school").get(
+                id=student_id,
+                school__is_verified=True,
+            )
         except Student.DoesNotExist:
-            return Response({"error": "Verified student record not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "Verified student record not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
         tx = FeeTransaction.objects.create(
@@ -106,7 +125,7 @@ class InitiatePaymentView(APIView):
 
         return Response({
             "message": "Payment initiated. Awaiting confirmation.",
-            "transaction_id": tx.id,
+            "transaction_id": str(tx.id),
             "checkout_request_id": checkout_id,
             "amount": tx.amount,
             "status": tx.status,
@@ -118,29 +137,49 @@ class PaymentWebhookView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        checkout_id = request.data.get("checkout_request_id")
-        provider_receipt = request.data.get("provider_receipt_no") or f"Q{uuid.uuid4().hex[:9].upper()}"
-        success = request.data.get("success", True)
+        checkout_id = (request.data.get("checkout_request_id") or "").strip()
+        if not checkout_id:
+            return Response(
+                {"error": "checkout_request_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        provider_receipt = (
+            request.data.get("provider_receipt_no")
+            or f"Q{uuid.uuid4().hex[:9].upper()}"
+        )
+        success = bool(request.data.get("success", True))
 
         try:
-            tx = FeeTransaction.objects.select_for_update().select_related("student", "school").get(
-                checkout_request_id=checkout_id
+            tx = (
+                FeeTransaction.objects.select_for_update()
+                .select_related("student", "school")
+                .get(checkout_request_id=checkout_id)
             )
         except FeeTransaction.DoesNotExist:
-            return Response({"error": "Transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "Transaction not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         # Idempotency guard: never credit the same transaction twice
         if tx.status == "COMPLETED":
-            receipt = getattr(tx, "receipt", None)
+            receipt = OfficialReceipt.objects.filter(transaction=tx).first()
             return Response({
                 "message": "Transaction already settled.",
                 "receipt_number": receipt.receipt_number if receipt else None,
+                "provider_receipt_no": tx.provider_receipt_no,
+                "balance_after": tx.student.fee_balance,
+                "verification_hash": receipt.verification_hash if receipt else None,
             })
 
         if not success:
             tx.status = "FAILED"
             tx.save(update_fields=["status"])
-            return Response({"message": "Transaction marked as failed."}, status=status.HTTP_200_OK)
+            return Response(
+                {"message": "Transaction marked as failed."},
+                status=status.HTTP_200_OK,
+            )
 
         student = Student.objects.select_for_update().get(id=tx.student_id)
         balance_before = student.fee_balance
@@ -156,24 +195,30 @@ class PaymentWebhookView(APIView):
 
         tx_suffix = str(tx.id).replace("-", "")[:8].upper()
         receipt_no = f"RCP-{timezone.now().strftime('%Y%m%d')}-{tx_suffix}"
-        raw_sig = f"{receipt_no}:{tx.id}:{provider_receipt}:{balance_after}"
-        verification_hash = hashlib.sha256(raw_sig.encode()).hexdigest()[:24]
-
-        receipt = OfficialReceipt.objects.create(
-            transaction=tx,
-            receipt_number=receipt_no,
-            balance_before=balance_before,
+        verification_hash = _build_verification_hash(
+            receipt_no=receipt_no,
+            tx_id=tx.id,
+            provider_receipt=provider_receipt,
             balance_after=balance_after,
-            verification_hash=verification_hash,
+        )
+
+        receipt, _ = OfficialReceipt.objects.get_or_create(
+            transaction=tx,
+            defaults={
+                "receipt_number": receipt_no,
+                "balance_before": balance_before,
+                "balance_after": balance_after,
+                "verification_hash": verification_hash,
+            },
         )
 
         return Response({
             "message": "Payment settled and receipt issued.",
             "receipt_number": receipt.receipt_number,
             "provider_receipt_no": tx.provider_receipt_no,
-            "balance_before": balance_before,
-            "balance_after": balance_after,
-            "verification_hash": verification_hash,
+            "balance_before": receipt.balance_before,
+            "balance_after": receipt.balance_after,
+            "verification_hash": receipt.verification_hash,
         })
 
 
@@ -207,7 +252,10 @@ class SchoolAdminDashboardView(APIView):
             .aggregate(total=Sum("amount"))["total"]
             or Decimal("0.00")
         )
-        total_outstanding = students.aggregate(total=Sum("fee_balance"))["total"] or Decimal("0.00")
+        total_outstanding = (
+            students.aggregate(total=Sum("fee_balance"))["total"]
+            or Decimal("0.00")
+        )
 
         return Response({
             "school": SchoolSerializer(school).data,
@@ -219,7 +267,7 @@ class SchoolAdminDashboardView(APIView):
             "students": StudentSerializer(students, many=True).data,
             "transactions": [
                 {
-                    "id": tx.id,
+                    "id": str(tx.id),
                     "admission_number": tx.student.admission_number,
                     "student_name": tx.student.full_name,
                     "amount": tx.amount,
@@ -240,7 +288,10 @@ class SchoolStudentUploadCSVView(APIView):
     def post(self, request):
         csv_file = request.FILES.get("file")
         if not csv_file:
-            return Response({"error": "No CSV file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "No CSV file uploaded."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         decoded = csv_file.read().decode("utf-8-sig")
         reader = csv.DictReader(io.StringIO(decoded))
@@ -311,7 +362,7 @@ class FounderConsoleView(APIView):
             },
             "schools": [
                 {
-                    "id": s.id,
+                    "id": str(s.id),
                     "name": s.name,
                     "code": s.code,
                     "mpesa_paybill": s.mpesa_paybill,
@@ -338,7 +389,10 @@ class FounderVerifySchoolView(APIView):
         try:
             school = School.objects.get(id=school_id)
         except School.DoesNotExist:
-            return Response({"error": "School not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "School not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         school.is_verified = bool(request.data.get("is_verified", not school.is_verified))
         school.save(update_fields=["is_verified"])
